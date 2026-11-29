@@ -83,6 +83,16 @@ bool finiteVector(const RRVector &vector)
     return true;
 }
 
+void certifyFiniteState(const RStructuralDynamicsState &state)
+{
+    if (!std::isfinite(state.time) || !finiteVector(state.q) || !finiteVector(state.v) ||
+        !finiteVector(state.a) || !finiteVector(state.externalForce) ||
+        !std::isfinite(state.kineticEnergy) || !std::isfinite(state.strainEnergy) ||
+        !std::isfinite(state.externalWork) || !std::isfinite(state.dampingDissipation) ||
+        !std::isfinite(state.energyBalanceResidual))
+        throw std::runtime_error("Dynamics state or energy ledger is non-finite");
+}
+
 bool sameBits(double a,double b)
 {
     return std::memcmp(&a,&b,sizeof(double)) == 0;
@@ -357,18 +367,27 @@ void RStructuralDynamicsIntegrator::initialize(const RRVector &q0, const RRVecto
     if (q0.size() != this->mass.getNRows() || v0.size() != this->mass.getNRows() ||
         !finiteVector(q0) || !finiteVector(v0) || !std::isfinite(time0))
         throw std::invalid_argument("Initial dynamics state has invalid dimensions or values");
-    this->accepted = {};
-    this->accepted.time = time0;
-    this->accepted.q = q0;
-    this->accepted.v = v0;
-    this->accepted.externalForce = this->evaluateForce(time0);
-    RRVector rhs = this->accepted.externalForce;
+    RStructuralDynamicsState initial;
+    initial.time = time0;
+    initial.q = q0;
+    initial.v = v0;
+    RRVector initialForce(this->mass.getNRows(),0.0);
+    this->force(time0,initial,initialForce);
+    if (initialForce.size() != this->mass.getNRows() || !finiteVector(initialForce))
+        throw std::invalid_argument("Force callback returned an invalid vector");
+    initial.externalForce = std::move(initialForce);
+    RRVector rhs = initial.externalForce;
     addScaled(rhs,product(this->damping,v0),-1.0);
     addScaled(rhs,product(this->stiffness,q0),-1.0);
-    this->accepted.a = this->solve(this->mass,rhs);
-    this->accepted.kineticEnergy = quadraticEnergy(this->mass,v0);
-    this->accepted.strainEnergy = quadraticEnergy(this->stiffness,q0);
-    this->initialMechanicalEnergy = this->accepted.kineticEnergy+this->accepted.strainEnergy;
+    initial.a = this->solve(this->mass,rhs);
+    initial.kineticEnergy = quadraticEnergy(this->mass,v0);
+    initial.strainEnergy = quadraticEnergy(this->stiffness,q0);
+    const double initialEnergy = initial.kineticEnergy+initial.strainEnergy;
+    certifyFiniteState(initial);
+    if (!std::isfinite(initialEnergy))
+        throw std::runtime_error("Dynamics initial mechanical energy is non-finite");
+    this->accepted = std::move(initial);
+    this->initialMechanicalEnergy = initialEnergy;
     this->fixedStep = 0.0;
     this->candidateReady = false;
     this->initialized = true;
@@ -496,6 +515,7 @@ const RStructuralDynamicsState &RStructuralDynamicsIntegrator::trialInterval(
     }
 
     this->updateEnergy(next,dt);
+    certifyFiniteState(next);
     this->candidate = std::move(next);
     this->candidateFixedStep = declaredFixedStep;
     this->candidateReady = true;
@@ -583,12 +603,14 @@ void RStructuralDynamicsIntegrator::restore(const RStructuralDynamicsCheckpoint 
         !std::isfinite(checkpoint.initialMechanicalEnergy) ||
         !std::isfinite(checkpoint.fixedStep) || checkpoint.fixedStep < 0.0)
         throw std::invalid_argument("Invalid dynamics checkpoint");
-    this->accepted = checkpoint.state;
-    this->accepted.kineticEnergy = quadraticEnergy(this->mass,this->accepted.v);
-    this->accepted.strainEnergy = quadraticEnergy(this->stiffness,this->accepted.q);
-    this->accepted.energyBalanceResidual = this->accepted.kineticEnergy+
-        this->accepted.strainEnergy-checkpoint.initialMechanicalEnergy-
-        this->accepted.externalWork+this->accepted.dampingDissipation;
+    auto restored = checkpoint.state;
+    restored.kineticEnergy = quadraticEnergy(this->mass,restored.v);
+    restored.strainEnergy = quadraticEnergy(this->stiffness,restored.q);
+    restored.energyBalanceResidual = restored.kineticEnergy+
+        restored.strainEnergy-checkpoint.initialMechanicalEnergy-
+        restored.externalWork+restored.dampingDissipation;
+    certifyFiniteState(restored);
+    this->accepted = std::move(restored);
     this->fixedStep = checkpoint.fixedStep;
     this->initialMechanicalEnergy = checkpoint.initialMechanicalEnergy;
     this->candidate = {};

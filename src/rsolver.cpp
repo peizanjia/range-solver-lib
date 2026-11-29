@@ -1216,6 +1216,9 @@ void RSolver::setAcceptedStructuralStepObserver(
 
 void RSolver::setAcceptedStepParticipant(std::shared_ptr<RAcceptedStepParticipant> participant)
 {
+    if (!participant && this->nativeAcceptedTraceOutput)
+        throw RError(RError::Type::InvalidInput,R_ERROR_REF,
+                     "Disable complete accepted trace output before removing its publication participant.");
     const bool axialSource = this->pModel->getProblemSetup().getStructuralPiezoAxialSetup().enabled;
     const bool mixedSource = this->pModel->getProblemSetup().getStructuralTrussDynamicsSetup().enabled && !axialSource;
     const bool layeredSource = this->pModel->getProblemSetup().getStructuralPiezoLayeredSetup().enabled;
@@ -1486,6 +1489,10 @@ void RSolver::runNativePiezo(NativeRun &run,uint stepBudget,std::unique_ptr<RMod
     // but cannot alter this invocation's prepared checkpoint boundary.
     const uint budget = stepBudget;
     const auto participant = this->acceptedStepParticipant;
+    const bool traceOutput = this->nativeAcceptedTraceOutput;
+    if (traceOutput && !participant)
+        throw RError(RError::Type::InvalidInput,R_ERROR_REF,
+                     "Complete accepted trace output requires its publication participant for the entire invocation.");
     uint invocationAcceptedSteps = 0;
     // QMap lookup/detach/allocation is before the decision interval. No map
     // operation occurs between final publication and the noexcept promotions.
@@ -1510,7 +1517,7 @@ void RSolver::runNativePiezo(NativeRun &run,uint stepBudget,std::unique_ptr<RMod
         {
             // The complete trace preserves every FE state independently of
             // display frequency; repeated MODEL output is a separate policy.
-            if(!this->nativeAcceptedTraceOutput)
+            if(!traceOutput)
                 outputTransaction.prepare(this->modelFileName,prepared->candidateModel().getTimeSolver());
             modelAssignmentAttempted = true;
             *this->pModel = prepared->candidateModel();
@@ -1529,7 +1536,7 @@ void RSolver::runNativePiezo(NativeRun &run,uint stepBudget,std::unique_ptr<RMod
                 run.validatePrepared(*prepared,*this->pModel);
             }
             monitoringTransaction.publish();
-            if(!this->nativeAcceptedTraceOutput)
+            if(!traceOutput)
                 stress->publishDeferredResults();
             // LAST recovery-authority publication is the decision boundary.
             // Between its return and these promotions: no allocation, model

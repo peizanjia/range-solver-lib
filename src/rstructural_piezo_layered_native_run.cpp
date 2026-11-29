@@ -121,6 +121,10 @@ void RStructuralPiezoLayeredNativeRun::certifyRuntime(const RStructuralPiezoLaye
     require(bits(s.physical.integrator.state.time,targetTime(s.completedFE)),"Layered physical time differs from canonical original clock");
     require(bits(s.physical.integrator.fixedStep,s.completedFE?dt:0.0),"Layered physical fixed step differs from frozen nominal FE interval");
     driver->restore(s.physical);
+    // The physical driver also supports explicitly chosen initial voltages.
+    // A facade restart must retain this source's original boundary instead.
+    const auto &initialVa=frozenAdapter.data().actuatorVoltages0;
+    require(sameVector(s.physical.initialActuatorVoltages,initialVa),"Layered initial actuator boundary differs from frozen source");
     require(sameVector(s.lastApplied,s.physical.heldActuatorVoltages) && s.heldRequested.size()==s.lastApplied.size() && s.envelopes.size()==callbacks.envelopes.size(),"Layered held/applied voltage dimensions mismatch");
     for(size_t i=0;i<s.envelopes.size();++i){const auto &a=s.envelopes[i],&b=callbacks.envelopes[i];require(bits(a.minimum,b.minimum)&&bits(a.maximum,b.maximum)&&bits(a.maximumRate,b.maximumRate),"Layered voltage envelope changed");require(s.lastApplied[i]>=a.minimum && s.lastApplied[i]<=a.maximum,"Layered accepted actuator voltage is outside its amplitude envelope");}
     for(double x:s.heldRequested)require(std::isfinite(x),"Nonfinite held layered voltage request");
@@ -130,6 +134,9 @@ void RStructuralPiezoLayeredNativeRun::certifyRuntime(const RStructuralPiezoLaye
     for(size_t i=0;i<s.actions.size();++i){const auto &a=s.actions[i];require(a.portId==ids[i] && bits(a.requested,s.heldRequested[i]) && bits(a.applied,s.lastApplied[i]),"Layered action table differs from held/applied boundary");
         double amp=a.requested,applied=amp;if(!s.envelopes.empty()){const auto &e=s.envelopes[i];require(a.previousApplied>=e.minimum && a.previousApplied<=e.maximum,"Layered previous applied actuator voltage is outside its amplitude envelope");amp=std::clamp(amp,e.minimum,e.maximum);const double delta=e.maximumRate*h;require(std::isfinite(delta),"Layered voltage rate overflow");applied=std::clamp(amp,a.previousApplied-delta,a.previousApplied+delta);}
         require(bits(amp,a.amplitudeLimited) && bits(applied,a.applied) && a.amplitudeClipped==(amp!=a.requested) && a.rateClipped==(applied!=amp),"Layered action conditioner record mismatch");}
+    if(!s.completedFE)require((callbacks.prepareFE || s.opaqueControllerState==callbacks.initialOpaqueControllerState) && s.lastFrameBytes.isEmpty(),"Layered initial controller state changed");
+    if(!s.completedFE || !callbacks.propose)require(sameVector(s.heldRequested,initialVa) && sameVector(s.lastApplied,initialVa),"Layered initial/held no-control voltage changed");
+    if(s.completedFE==1 || !callbacks.propose)for(size_t i=0;i<s.actions.size();++i)require(bits(s.actions[i].previousApplied,initialVa[i]),"Layered initial or no-control previous voltage changed");
     if(callbacks.validateOpaque)callbacks.validateOpaque(s.opaqueControllerState,s.completedFE,s.controlTick,s.controlPhase);
     if(callbacks.validateAcceptedBoundary)callbacks.validateAcceptedBoundary(s);
     if(!callbacks.validateOpaque && !callbacks.validateAcceptedBoundary)require(s.opaqueControllerState.isEmpty() && s.lastFrameBytes.isEmpty(),"No-control runtime contains hidden controller data");

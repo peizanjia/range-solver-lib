@@ -9,7 +9,7 @@
 namespace {
 void require(bool ok,const char *message)
 { if (!ok) throw std::invalid_argument(message); }
-double finite(double x)
+double checkedFinite(double x)
 { require(std::isfinite(x),"Native piezo readout is nonfinite or unrepresentable"); return x; }
 
 // Compensated, exponent-scaled arithmetic keeps small increments separate from
@@ -26,7 +26,7 @@ Number product(std::initializer_list<double> factors)
 {
     Number n{1.0,0.0,0};
     for(double x:factors) {
-        int e=0; const double f=std::frexp(finite(x),&e);
+        int e=0; const double f=std::frexp(checkedFinite(x),&e);
         if(f==0.0) return {};
         const double h=n.hi*f;
         n=normalize(h,std::fma(n.hi,f,-h)+n.lo*f,n.exponent+e);
@@ -49,10 +49,10 @@ Number sum(std::initializer_list<Number> terms)
 }
 double value(Number n,double divisor=1.0)
 {
-    require(finite(divisor)>0.0,"Native piezo readout divisor must be positive");
+    require(checkedFinite(divisor)>0.0,"Native piezo readout divisor must be positive");
     int e=0; const double f=std::frexp(divisor,&e),q=n.hi/f;
     n=normalize(q,(std::fma(-q,f,n.hi)+n.lo)/f,n.exponent-e);
-    return finite(std::ldexp(n.hi+n.lo,n.exponent));
+    return checkedFinite(std::ldexp(n.hi+n.lo,n.exponent));
 }
 double lengthIncrement(const RStructuralTrussDynamicsSystem &s,const RStructuralTrussMember &m,
                        const std::vector<double> &q,const std::vector<double> &q0)
@@ -65,7 +65,7 @@ double lengthIncrement(const RStructuralTrussDynamicsSystem &s,const RStructural
         d[a]=value(sum({product({q[j]}),product({-q0[j]}),product({-q[i]}),product({q0[i]})}));
         next[a]=value(sum({product({c[a]}),product({d[a]})}));
     }
-    const double l0=finite(std::hypot(c[0],c[1],c[2])),l=finite(std::hypot(next[0],next[1],next[2]));
+    const double l0=checkedFinite(std::hypot(c[0],c[1],c[2])),l=checkedFinite(std::hypot(next[0],next[1],next[2]));
     require(l0>0.0 && l>0.0,"Native piezo readout chord collapsed");
     const double denominator=value(sum({product({.5,l0}),product({.5,l})}));
     // |c+d|-|c|=(c.d+.5*d.d)/(.5*|c+d|+.5*|c|).
@@ -75,8 +75,8 @@ double lengthIncrement(const RStructuralTrussDynamicsSystem &s,const RStructural
 }
 double inputValue(const RStructuralTrussInput &input)
 {
-    if(const auto *v=std::get_if<RStructuralTrussVoltage>(&input)) return finite(v->value);
-    if(const auto *q=std::get_if<RStructuralTrussCharge>(&input)) return finite(q->value);
+    if(const auto *v=std::get_if<RStructuralTrussVoltage>(&input)) return checkedFinite(v->value);
+    if(const auto *q=std::get_if<RStructuralTrussCharge>(&input)) return checkedFinite(q->value);
     throw std::invalid_argument("Native piezo readout requires an electrical boundary");
 }
 bool sameBoundary(const RStructuralTrussInput &a,const RStructuralTrussInput &b)
@@ -167,11 +167,11 @@ RStructuralPiezoNativeReadout::RStructuralPiezoNativeReadout(
     double externalNorm=0.0,internalNorm=0.0;
     for(std::size_t d=0;d<system.prescribedMask.size();++d) if(!system.prescribedMask[d]) {
         const double f=frozenReference.inputs.externalForces[d],i=frozenReference.assembly.internalForces[d];
-        frozenReference.freeForceResidualNorm=finite(std::hypot(frozenReference.freeForceResidualNorm,finite(i-f)));
-        externalNorm=finite(std::hypot(externalNorm,f)); internalNorm=finite(std::hypot(internalNorm,i));
+        frozenReference.freeForceResidualNorm=checkedFinite(std::hypot(frozenReference.freeForceResidualNorm,checkedFinite(i-f)));
+        externalNorm=checkedFinite(std::hypot(externalNorm,f)); internalNorm=checkedFinite(std::hypot(internalNorm,i));
     }
     frozenReference.forceScale=std::max(externalNorm,internalNorm);
-    frozenReference.forceTolerance=finite(adapter.options().absForceTol+finite(adapter.options().relForceTol*frozenReference.forceScale));
+    frozenReference.forceTolerance=checkedFinite(adapter.options().absForceTol+checkedFinite(adapter.options().relForceTol*frozenReference.forceScale));
     if(catalog.workpoint.available) {
         require(frozenReference.freeForceResidualNorm<=frozenReference.forceTolerance,"Native piezo explicit workpoint is not in free-force equilibrium");
         for(const auto &port:catalog.workpoint.ports) {
@@ -179,8 +179,8 @@ RStructuralPiezoNativeReadout::RStructuralPiezoNativeReadout(
             const auto &actual=*frozenReference.assembly.memberResponses[index].electrical;
             RStructuralPiezoNativeElectricalResidual residual;
             residual.portId=port.portId;
-            residual.voltageResidual=finite(actual.voltage-port.V0);
-            residual.chargeResidual=finite(actual.conductorCharge-port.Q0);
+            residual.voltageResidual=checkedFinite(actual.voltage-port.V0);
+            residual.chargeResidual=checkedFinite(actual.conductorCharge-port.Q0);
             residual.voltageScale=std::max(std::fabs(actual.voltage),std::fabs(port.V0));
             residual.chargeScale=std::max(std::fabs(actual.conductorCharge),std::fabs(port.Q0));
             require(relativeMatch(residual.voltageResidual,residual.voltageScale) &&
@@ -216,7 +216,7 @@ std::vector<RStructuralPiezoNativeReadoutSample> RStructuralPiezoNativeReadout::
     validateBoundaries(state.appliedInputs);
     require(state.systemIdentity==driver.systemIdentity() && state.displacements.size()==system.referenceNodes.size()*3 &&
             assembly.memberResponses.size()==system.members.size(),"Native piezo readout state/assembly identity or dimensions mismatch");
-    for(double q:state.displacements) finite(q);
+    for(double q:state.displacements) checkedFinite(q);
     std::vector<RStructuralPiezoNativeReadoutSample> samples;
     samples.reserve(catalog.ports.size());
     for(std::size_t i=0;i<catalog.ports.size();++i) {
@@ -253,7 +253,7 @@ std::vector<RStructuralPiezoNativeReadoutSample> RStructuralPiezoNativeReadout::
                                    product({-double(p.amplifierPolarity),p.Qref}),product({double(p.amplifierPolarity),sample.deltaCharge})}),p.Cf);
             sample.deltaValue=value(product({double(p.amplifierPolarity),sample.deltaCharge}),p.Cf); break;
         }
-        for(double v:{sample.voltage,sample.charge,sample.deltaVoltage,sample.deltaCharge,sample.value,sample.deltaValue}) finite(v);
+        for(double v:{sample.voltage,sample.charge,sample.deltaVoltage,sample.deltaCharge,sample.value,sample.deltaValue}) checkedFinite(v);
         samples.push_back(sample);
     }
     return samples;

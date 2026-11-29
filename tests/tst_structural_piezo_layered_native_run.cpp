@@ -1,7 +1,9 @@
 #include <QtTest>
 #include <QTemporaryDir>
+#include <QFile>
 #include <rml_model.h>
 #include <rbl_error.h>
+#include "rsolver.h"
 #include "rstructural_piezo_element_operators.h"
 #include "rstructural_piezo_layered_native_run.h"
 #include "rstructural_piezo_layered_restart_codec.h"
@@ -80,6 +82,10 @@ RModel advance(Run &run,const RModel &source){auto step=run.prepare(source);run.
 class TestStructuralPiezoLayeredNativeRun:public QObject {
     Q_OBJECT
 private slots:
+    void tracePublicationCannotLoseItsParticipant();
+    void tracePolicyAndParticipantAreFrozenPerInvocation();
+    void tracePublicationFailureRollsBackAndRetries();
+    void restoredInitialAndUncontrolledVoltagesMatchSource();
     void diskEverySplit_data();
     void diskEverySplit();
     void preparedTamperAndSourceInvalidation();
@@ -434,6 +440,172 @@ void TestStructuralPiezoLayeredNativeRun::continuousPlateElectrodeChargeReadoutA
     auto brokenSetup=broken.getProblemSetup().getStructuralPiezoLayeredSetup();
     brokenSetup.members[1].layers[1].portId="undeclared";
     QVERIFY(rejects([&]{brokenSetup.bindToModel(broken);}));
+} REPORT_EXCEPTIONS
+void TestStructuralPiezoLayeredNativeRun::tracePublicationCannotLoseItsParticipant() try {
+    struct Publication final : RAcceptedStepPublication {
+        uint &published, &committed;
+        Publication(uint &p,uint &c):published(p),committed(c) {}
+        void publish() override { ++published; }
+        bool rollback() noexcept override { return true; }
+        void commit() noexcept override { ++committed; }
+    };
+    struct Participant final : RAcceptedStepParticipant {
+        uint staged=0,published=0,committed=0;
+        std::unique_ptr<RAcceptedStepPublication> stage(const RModel &,const RAcceptedStepIdentity &) override {
+            ++staged;
+            return std::make_unique<Publication>(published,committed);
+        }
+    };
+    auto source=scene();
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    RSolver solver(source,directory.filePath("trace.rbm"),QString());
+    QVERIFY(rejects([&]{solver.setNativeAcceptedTraceOutput(true);}));
+    auto participant=std::make_shared<Participant>();
+    solver.setAcceptedStepParticipant(participant);
+    solver.setNativeAcceptedTraceOutput(true);
+    // Previously this silently removed the only output publisher while the
+    // solver continued suppressing the ordinary MODEL/result output route.
+    QVERIFY(rejects([&]{solver.setAcceptedStepParticipant(nullptr);}));
+    solver.setNativeLayeredStepBudget(1);
+    solver.run();
+    QCOMPARE(participant->staged,1u);
+    QCOMPARE(participant->published,1u);
+    QCOMPARE(participant->committed,1u);
+    QCOMPARE(source.getProblemSetup().getStructuralPiezoLayeredRestart().available,true);
+    // Explicitly return to the ordinary output policy before detaching.
+    solver.setNativeAcceptedTraceOutput(false);
+    solver.setAcceptedStepParticipant(nullptr);
+    QVERIFY(rejects([&]{solver.setNativeAcceptedTraceOutput(true);}));
+} REPORT_EXCEPTIONS
+void TestStructuralPiezoLayeredNativeRun::tracePolicyAndParticipantAreFrozenPerInvocation() try {
+    struct Publication final : RAcceptedStepPublication {
+        uint &commits;
+        explicit Publication(uint &value):commits(value) {}
+        void publish() override {}
+        bool rollback() noexcept override { return true; }
+        void commit() noexcept override { ++commits; }
+    };
+    struct Participant final : RAcceptedStepParticipant {
+        uint stages=0,commits=0;
+        std::function<void()> onStage;
+        std::unique_ptr<RAcceptedStepPublication> stage(const RModel &,const RAcceptedStepIdentity &) override {
+            ++stages;
+            if(onStage)onStage();
+            return std::make_unique<Publication>(commits);
+        }
+    };
+    auto source=scene();
+    source.getProblemSetup().getStructuralDynamicsSetup().setOutputFrequency(1);
+    source.getProblemSetup().getStructuralPiezoLayeredSetup().bindToModel(source);
+    QTemporaryDir directory;QVERIFY(directory.isValid());
+    const QString output=directory.filePath("policy.rbm");
+    RSolver solver(source,output,QString());
+    auto first=std::make_shared<Participant>(),later=std::make_shared<Participant>();
+    first->onStage=[&]{
+        // Change the policy between snapshot preparation and publication.
+        // Only the next invocation may observe either setting.
+        solver.setNativeAcceptedTraceOutput(false);
+        solver.setAcceptedStepParticipant(later);
+    };
+    solver.setAcceptedStepParticipant(first);
+    solver.setNativeAcceptedTraceOutput(true);
+    uint resultFrames=0;
+    solver.setResultFrameObserver([&](const RSolverResultFrame &){++resultFrames;});
+    solver.setNativeLayeredStepBudget(2);
+    solver.run();
+    QCOMPARE(first->stages,2u);QCOMPARE(first->commits,2u);
+    QCOMPARE(later->stages,0u);QCOMPARE(resultFrames,0u);
+    QVERIFY(!QFile::exists(output));
+    QCOMPARE(Codec::decode(source.getProblemSetup().getStructuralPiezoLayeredRestart().stateBytes).completedFE,2u);
+    solver.setNativeLayeredStepBudget(1);
+    solver.run();
+    QCOMPARE(first->stages,2u);QCOMPARE(later->stages,1u);QCOMPARE(later->commits,1u);
+    QCOMPARE(resultFrames,1u);QVERIFY(QFile::exists(output));
+    // Ordinary MODEL output is real persistence, unlike the scheduling double.
+    RModel disk;disk.read(output);
+    QCOMPARE(disk.getProblemSetup().getStructuralPiezoLayeredRestart().stateBytes,
+             source.getProblemSetup().getStructuralPiezoLayeredRestart().stateBytes);
+    disk.getProblemSetup().setRestart(true);Run restored(disk);
+    QCOMPARE(restored.completedSteps(),3u);
+} REPORT_EXCEPTIONS
+void TestStructuralPiezoLayeredNativeRun::tracePublicationFailureRollsBackAndRetries() try {
+    struct Participant final : RAcceptedStepParticipant {
+        bool fail=true;
+        uint stages=0,publishes=0,rollbacks=0,commits=0;
+        struct Publication final : RAcceptedStepPublication {
+            Participant &owner;
+            explicit Publication(Participant &value):owner(value) {}
+            void publish() override {
+                ++owner.publishes;
+                if(owner.fail)throw std::runtime_error("injected trace publication failure");
+            }
+            bool rollback() noexcept override { ++owner.rollbacks;return true; }
+            void commit() noexcept override { ++owner.commits; }
+        };
+        std::unique_ptr<RAcceptedStepPublication> stage(const RModel &,const RAcceptedStepIdentity &) override {
+            ++stages;return std::make_unique<Publication>(*this);
+        }
+    };
+    auto source=scene();QTemporaryDir directory;QVERIFY(directory.isValid());
+    const QString output=directory.filePath("retry.rbm");
+    RSolver solver(source,output,QString());auto participant=std::make_shared<Participant>();
+    solver.setAcceptedStepParticipant(participant);solver.setNativeAcceptedTraceOutput(true);
+    solver.setNativeLayeredStepBudget(1);
+    QVERIFY_EXCEPTION_THROWN(solver.run(),std::runtime_error);
+    QCOMPARE(participant->stages,1u);QCOMPARE(participant->publishes,1u);
+    QCOMPARE(participant->rollbacks,1u);QCOMPARE(participant->commits,0u);
+    QVERIFY(!source.getProblemSetup().getStructuralPiezoLayeredRestart().available);
+    QVERIFY(!QFile::exists(output));QVERIFY(solver.isNativeLayeredRetryable());
+    participant->fail=false;solver.run();
+    QCOMPARE(participant->stages,2u);QCOMPARE(participant->publishes,2u);
+    QCOMPARE(participant->rollbacks,1u);QCOMPARE(participant->commits,1u);
+    QCOMPARE(Codec::decode(source.getProblemSetup().getStructuralPiezoLayeredRestart().stateBytes).completedFE,1u);
+} REPORT_EXCEPTIONS
+void TestStructuralPiezoLayeredNativeRun::restoredInitialAndUncontrolledVoltagesMatchSource() try {
+    const auto expectRestoreFailure=[](const RModel &model,const QString &message) {
+        bool rejected=false;
+        try { Run invalid(model); }
+        catch(const std::invalid_argument &error) {
+            rejected=true;
+            QCOMPARE(QString::fromUtf8(error.what()),message);
+        }
+        QVERIFY(rejected);
+    };
+    auto source=scene();Run run(source);
+    const auto baseline=Codec::encode(run.acceptedRuntime());
+    const auto &runtime=run.acceptedRuntime();
+    const size_t n=6*run.adapter().mesh().nodeIds.size();
+    RStructuralPiezoLayeredDynamics physical(run.adapter(),RMatrixSolverConf(RMatrixSolverConf::GMRES),
+        runtime.initialTime,[n](double){return std::vector<double>(n,0);},runtime.forcingIdentity);
+    auto model=run.acceptedModel(source);model.getProblemSetup().setRestart(true);
+    Run validInitial(model);QCOMPARE(Codec::encode(validInitial.acceptedRuntime()),baseline);
+    auto altered=runtime;
+    altered.physical=physical.initialize({.2});
+    physical.restore(altered.physical); // Fresh valid production seal, not a corrupt byte fixture.
+    altered.heldRequested=altered.lastApplied={.2};
+    model.getProblemSetup().getStructuralPiezoLayeredRestart().stateBytes=Codec::encode(altered);
+    expectRestoreFailure(model,"Layered initial actuator boundary differs from frozen source");
+    // Independently reject a pending voltage request before the first control tick.
+    altered=runtime;altered.heldRequested={.2};
+    model.getProblemSetup().getStructuralPiezoLayeredRestart().stateBytes=Codec::encode(altered);
+    expectRestoreFailure(model,"Layered initial/held no-control voltage changed");
+    advance(run,source);
+    model=run.acceptedModel(source);model.getProblemSetup().setRestart(true);
+    Run validAccepted(model);QCOMPARE(Codec::encode(validAccepted.acceptedRuntime()),Codec::encode(run.acceptedRuntime()));
+    altered=run.acceptedRuntime();
+    altered.physical=physical.trialOnGrid(physical.initialize(),{.2},1,.01);
+    physical.restore(altered.physical);
+    altered.heldRequested=altered.lastApplied={.2};
+    altered.actions[0].requested=altered.actions[0].amplitudeLimited=altered.actions[0].applied=.2;
+    model.getProblemSetup().getStructuralPiezoLayeredRestart().stateBytes=Codec::encode(altered);
+    expectRestoreFailure(model,"Layered initial/held no-control voltage changed");
+    // A fake previous command can satisfy the no-envelope conditioner equation,
+    // but cannot describe the source's first accepted interval.
+    altered=run.acceptedRuntime();altered.actions[0].previousApplied=.2;
+    model.getProblemSetup().getStructuralPiezoLayeredRestart().stateBytes=Codec::encode(altered);
+    expectRestoreFailure(model,"Layered initial or no-control previous voltage changed");
+    QCOMPARE(run.completedSteps(),1u);
 } REPORT_EXCEPTIONS
 QTEST_APPLESS_MAIN(TestStructuralPiezoLayeredNativeRun)
 #include "tst_structural_piezo_layered_native_run.moc"

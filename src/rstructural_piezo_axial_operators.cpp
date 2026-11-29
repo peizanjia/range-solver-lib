@@ -9,7 +9,7 @@
 namespace {
 void require(bool ok,const char *message)
 { if (!ok) throw std::invalid_argument(message); }
-double finite(double x)
+double checkedFinite(double x)
 { require(std::isfinite(x),"Axial operator is nonfinite or unrepresentable"); return x; }
 std::vector<double> zeros(std::size_t rows,std::size_t columns)
 {
@@ -29,15 +29,15 @@ std::vector<double> select(const std::vector<double> &x,const std::vector<std::s
     std::vector<double> result; result.reserve(map.size());
     for(auto d:map) result.push_back(x.at(d)); return result;
 }
-void add(double &target,double x) { target=finite(target+finite(x)); }
+void add(double &target,double x) { target=checkedFinite(target+checkedFinite(x)); }
 // Evaluate the complete product/ratio before materializing its binary64
 // exponent. Intermediate underflow/overflow must not erase a representable
 // cross term (MSVC long double has the same range as double).
 double productRatio(std::initializer_list<double> factors,double divisor,const char *context)
 {
-    require(finite(divisor)>0,"Axial scaled product divisor must be positive");
+    require(checkedFinite(divisor)>0,"Axial scaled product divisor must be positive");
     bool zero=false;
-    for(double factor:factors) { finite(factor); zero=zero || factor==0; }
+    for(double factor:factors) { checkedFinite(factor); zero=zero || factor==0; }
     if(zero) return 0;
     double fraction=1; int exponent=0;
     for(double factor:factors) {
@@ -57,7 +57,7 @@ bool decompositionMatches(double native,double first,double second,double contri
     const double scale=std::max({std::fabs(native),std::fabs(first),std::fabs(second),contributionScale});
     if(scale==0) return native==0 && first==0 && second==0;
     const double tolerance=1024*std::numeric_limits<double>::epsilon()*double(members+2);
-    return std::fabs(finite(native/scale-first/scale-second/scale))<=tolerance;
+    return std::fabs(checkedFinite(native/scale-first/scale-second/scale))<=tolerance;
 }
 // Normalize by the stiffness diagonal before Cholesky. This detects mechanisms
 // and unstable references without an arbitrary dimensional stiffness floor.
@@ -73,12 +73,12 @@ double certifyStiffness(const RStructuralPiezoAxialOperatorBlock &b)
     double minimum=1;
     const double tolerance=1024*std::numeric_limits<double>::epsilon()*double(n);
     for(std::size_t i=0;i<n;++i) for(std::size_t j=0;j<=i;++j) {
-        double v=finite((b.K[i*n+j]/scale[i])/scale[j]);
-        for(std::size_t k=0;k<j;++k) v=finite(v-l[i*n+k]*l[j*n+k]);
+        double v=checkedFinite((b.K[i*n+j]/scale[i])/scale[j]);
+        for(std::size_t k=0;k<j;++k) v=checkedFinite(v-l[i*n+k]*l[j*n+k]);
         if(i==j) {
             require(v>tolerance,"Axial working point has a mechanism, instability or unresolved conditioning");
             minimum=std::min(minimum,v); l[i*n+j]=std::sqrt(v);
-        } else l[i*n+j]=finite(v/l[j*n+j]);
+        } else l[i*n+j]=checkedFinite(v/l[j*n+j]);
     }
     return minimum;
 }
@@ -104,7 +104,7 @@ RStructuralPiezoAxialOperators RStructuralPiezoAxialOperators::compile(const RMo
     result.q0=ref.displacements; result.f0=ref.inputs.externalForces;
     result.internalForce0=ref.assembly.internalForces; result.reactions0=result.internalForce0;
     for(std::size_t d=0;d<result.q0.size();++d) {
-        result.reactions0[d]=finite(result.reactions0[d]-result.f0[d]);
+        result.reactions0[d]=checkedFinite(result.reactions0[d]-result.f0[d]);
         RStructuralPiezoAxialDof dof{maps.orderedPhysicalNodeIds.at(d/3),uint(d%3),d,s.prescribedMask[d]};
         result.fullDofs.push_back(dof);
         if(!dof.prescribed) { result.freeDofs.push_back(dof); result.freeToFull.push_back(d); }
@@ -142,13 +142,13 @@ RStructuralPiezoAxialOperators RStructuralPiezoAxialOperators::compile(const RMo
     for(std::size_t m=0;m<s.members.size();++m) {
         const auto &member=s.members[m]; const auto &response=ref.assembly.memberResponses[m];
         RStructuralTrussVector3 direction{};
-        for(std::size_t a=0;a<3;++a) direction[a]=finite((finite(s.referenceNodes[member.node2][a]-s.referenceNodes[member.node1][a])+
-            finite(ref.displacements[3*member.node2+a]-ref.displacements[3*member.node1+a]))/response.length);
+        for(std::size_t a=0;a<3;++a) direction[a]=checkedFinite((checkedFinite(s.referenceNodes[member.node2][a]-s.referenceNodes[member.node1][a])+
+            checkedFinite(ref.displacements[3*member.node2+a]-ref.displacements[3*member.node1+a]))/response.length);
         double materialTangent=response.axialTangent;
         if(const auto *law=std::get_if<RStructuralTrussPiezoLaw>(&member.law)) materialTangent=law->axialStiffness;
         if(const auto *law=std::get_if<RStructuralTrussCableLaw>(&member.law)) {
             const auto l0=std::get<RStructuralTrussCableLength>(ref.inputs.memberInputs[m]).value;
-            const double trial=finite(law->initialTension+finite((law->axialRigidity/l0)*finite(response.length-l0)));
+            const double trial=checkedFinite(law->initialTension+checkedFinite((law->axialRigidity/l0)*checkedFinite(response.length-l0)));
             const double scale=std::max({std::fabs(law->initialTension),std::fabs((law->axialRigidity/l0)*(response.length-l0)),law->axialRigidity});
             require(std::fabs(trial)>128*std::numeric_limits<double>::epsilon()*scale,
                     "Axial working point lies at an unresolved cable slack/taut kink");
@@ -179,8 +179,8 @@ RStructuralPiezoAxialOperators RStructuralPiezoAxialOperators::compile(const RMo
         const auto &response=ref.assembly.memberResponses[m];
         b.Ce[j*p+j]=law.capacitance; shortInputs[m]=RStructuralTrussVoltage{result.V0[j]};
         for(std::size_t a=0;a<3;++a) {
-            const double direction=finite((finite(s.referenceNodes[member.node2][a]-s.referenceNodes[member.node1][a])+
-                finite(ref.displacements[3*member.node2+a]-ref.displacements[3*member.node1+a]))/response.length);
+            const double direction=checkedFinite((checkedFinite(s.referenceNodes[member.node2][a]-s.referenceNodes[member.node1][a])+
+                checkedFinite(ref.displacements[3*member.node2+a]-ref.displacements[3*member.node1+a]))/response.length);
             const double coupling=productRatio({law.coupling,direction},1,
                 "Axial coupling contribution is outside binary64 representability");
             b.G[(3*member.node1+a)*p+j]=-coupling;
@@ -195,7 +195,7 @@ RStructuralPiezoAxialOperators RStructuralPiezoAxialOperators::compile(const RMo
             }
         const auto input=electricalInputs.find(result.orderedPortIds[j]);
         if(input!=electricalInputs.end()) {
-            for(std::size_t i=0;i<n;++i) b.B[i*b.inputs+input->second]=finite(-b.G[i*p+j]);
+            for(std::size_t i=0;i<n;++i) b.B[i*b.inputs+input->second]=checkedFinite(-b.G[i*p+j]);
         }
     }
     const auto shortAssembly=RStructuralTrussAssembly::evaluate(s.referenceNodes,ref.displacements,s.members,shortInputs);
@@ -233,7 +233,7 @@ RStructuralPiezoAxialOperators RStructuralPiezoAxialOperators::compile(const RMo
         for(std::size_t d=0;d<n;++d) b.Lq[row*n+d]=productRatio({qFactor,b.G[d*p+j]},qDivisor,
             "Axial readout contribution is outside binary64 representability");
         const auto input=electricalInputs.find(output.portId);
-        if(input!=electricalInputs.end()) b.D[row*b.inputs+input->second]=finite(direct);
+        if(input!=electricalInputs.end()) b.D[row*b.inputs+input->second]=checkedFinite(direct);
     }
     auto &f=result.free; const auto nf=result.freeToFull.size(); f=block(nf,p,b.inputs,b.outputs);
     f.Ce=b.Ce; f.D=b.D;
@@ -254,7 +254,7 @@ RStructuralPiezoAxialOperators RStructuralPiezoAxialOperators::compile(const RMo
     result.minimumNormalizedStiffnessPivot=certifyStiffness(f);
     const auto initial=adapter.sourceInitialState();
     result.initialDeltaQ.resize(n); result.initialVelocity=initial.velocities; result.initialAcceleration=initial.accelerations;
-    for(std::size_t d=0;d<n;++d) result.initialDeltaQ[d]=finite(initial.displacements[d]-result.q0[d]);
+    for(std::size_t d=0;d<n;++d) result.initialDeltaQ[d]=checkedFinite(initial.displacements[d]-result.q0[d]);
     result.freeInitialDeltaQ=select(result.initialDeltaQ,result.freeToFull);
     result.freeInitialVelocity=select(result.initialVelocity,result.freeToFull);
     result.freeInitialAcceleration=select(result.initialAcceleration,result.freeToFull);

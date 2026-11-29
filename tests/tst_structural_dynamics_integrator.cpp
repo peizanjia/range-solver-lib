@@ -120,6 +120,7 @@ private slots:
     void acceptedPowerLedgerIsCommittedAndRestored();
     void heldControlJumpRefreshesBoundaryAcceleration();
     void invalidStepAndForce();
+    void finiteInputsCannotPublishOverflowedEnergy();
     void canonicalGridTwentyThousandStepsAndRestore();
     void canonicalGridRejectsInvalidClockAndStep();
     void scaleSeparatedNewmarkKeepsSmallForceRows_data();
@@ -571,6 +572,47 @@ void TestStructuralDynamicsIntegrator::invalidStepAndForce()
                                { force.resize(2); });
     QVERIFY_EXCEPTION_THROWN(badForce.initialize(RRVector(1,0.0),RRVector(1,0.0)),
                              std::invalid_argument);
+}
+
+void TestStructuralDynamicsIntegrator::finiteInputsCannotPublishOverflowedEnergy()
+{
+    const auto make=[](double force) {
+        return Integrator(scalarMatrix(1.0),scalarMatrix(0.0),scalarMatrix(0.0),solverConf(),{},
+            [force](double,const RStructuralDynamicsState &,RRVector &out){out[0]=force;});
+    };
+    const auto expectEnergyFailure=[](const std::function<void()> &operation) {
+        bool rejected=false;
+        try { operation(); }
+        catch (const std::runtime_error &error) {
+            rejected=true;
+            QCOMPARE(QString::fromUtf8(error.what()),QString("Dynamics state or energy ledger is non-finite"));
+        }
+        QVERIFY(rejected);
+    };
+    auto fresh=make(0.0);
+    expectEnergyFailure([&]{fresh.initialize(RRVector(1,0.0),RRVector(1,1e200));});
+    QVERIFY_EXCEPTION_THROWN(fresh.acceptedState(),std::logic_error);
+    fresh.initialize(RRVector(1,0.0),RRVector(1,1e150));
+    QVERIFY(std::isfinite(fresh.acceptedState().kineticEnergy));
+    const auto accepted=fresh.checkpoint();
+    expectEnergyFailure([&]{fresh.initialize(RRVector(1,0.0),RRVector(1,1e200));});
+    checkpointBitsEqual(fresh.checkpoint(),accepted);
+    auto bad=accepted;bad.state.v[0]=1e200;
+    expectEnergyFailure([&]{fresh.restore(bad);});
+    checkpointBitsEqual(fresh.checkpoint(),accepted);
+
+    // Every q/v/a and original linear equation remains finite. Only the
+    // quadratic energy/work ledger overflows; a force/linear-solve guard is
+    // insufficient to reject this candidate.
+    auto trial=make(1e140);
+    trial.initialize(RRVector(1,0.0),RRVector(1,1e154));
+    const auto before=trial.checkpoint();
+    QVERIFY(std::isfinite(before.state.kineticEnergy));
+    expectEnergyFailure([&]{trial.trialStep(1e14);});
+    QVERIFY(!trial.hasCandidate());
+    checkpointBitsEqual(trial.checkpoint(),before);
+    trial.trialStep(1.0);trial.acceptStep();
+    QVERIFY(std::isfinite(trial.acceptedState().energyBalanceResidual));
 }
 
 void TestStructuralDynamicsIntegrator::canonicalGridTwentyThousandStepsAndRestore()
