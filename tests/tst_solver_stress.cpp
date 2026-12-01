@@ -1700,13 +1700,21 @@ void TestSolverStress::staticSurfaceFormulations()
     const uint tip1 = model.getNNodes()-1;
     const double tipDisplacement = 0.5*(nodeValue(model,R_VARIABLE_DISPLACEMENT,0,tip0)
                                       + nodeValue(model,R_VARIABLE_DISPLACEMENT,0,tip1));
-    QVERIFY2(std::fabs(tipDisplacement-expectedDisplacement) < 0.02*expectedDisplacement,
+    QVERIFY2(std::fabs(tipDisplacement-expectedDisplacement) < 1.0e-6*expectedDisplacement,
              qPrintable(QString("Tip displacement = %1 m, expected %2 m")
                         .arg(tipDisplacement).arg(expectedDisplacement)));
 
     const double expectedStressX = tipForce/(width*thickness);
     const double expectedStressY = expectedStressX
                                  * (selected == RElementFormulation::PlaneStress ? v : v/(1.0-v));
+    const double expectedStressZ = selected == RElementFormulation::PlaneStress
+                                 ? 0.0
+                                 : expectedStressY;
+    const double expectedVonMises = std::sqrt(0.5*(
+                                  (expectedStressX-expectedStressY)*(expectedStressX-expectedStressY)
+                                + (expectedStressY-expectedStressZ)*(expectedStressY-expectedStressZ)
+                                + (expectedStressZ-expectedStressX)*(expectedStressZ-expectedStressX)));
+    const double stressTolerance = 1.0e-6*expectedStressX;
     uint checked = 0;
     for (uint i=0;i<model.getNElements();i++)
     {
@@ -1716,19 +1724,27 @@ void TestSolverStress::staticSurfaceFormulations()
         }
         const double stressX = elementValue(model,R_VARIABLE_STRESS_X,i);
         const double stressY = elementValue(model,R_VARIABLE_STRESS_Y,i);
-        QVERIFY2(std::fabs(stressX-expectedStressX) < 0.03*expectedStressX,
+        const double stressZ = elementValue(model,R_VARIABLE_STRESS_Z,i);
+        const double vonMises = elementValue(model,R_VARIABLE_STRESS_VON_MISES,i);
+        QVERIFY2(std::fabs(stressX-expectedStressX) < stressTolerance,
                  qPrintable(QString("Element %1: stress X = %2 Pa, expected %3 Pa")
                             .arg(i).arg(stressX).arg(expectedStressX)));
-        QVERIFY2(std::fabs(stressY-expectedStressY) < 0.03*expectedStressX,
+        QVERIFY2(std::fabs(stressY-expectedStressY) < stressTolerance,
                  qPrintable(QString("Element %1: stress Y = %2 Pa, expected %3 Pa")
                             .arg(i).arg(stressY).arg(expectedStressY)));
+        QVERIFY2(std::fabs(stressZ-expectedStressZ) < stressTolerance,
+                 qPrintable(QString("Element %1: local stress Z = %2 Pa, expected %3 Pa")
+                            .arg(i).arg(stressZ).arg(expectedStressZ)));
+        QVERIFY2(std::fabs(vonMises-expectedVonMises) < stressTolerance,
+                 qPrintable(QString("Element %1: von Mises = %2 Pa, expected %3 Pa")
+                            .arg(i).arg(vonMises).arg(expectedVonMises)));
         checked++;
     }
     QVERIFY(checked > 0);
 
     const double reaction = nodeValue(model,R_VARIABLE_FORCE,0,0)
                           + nodeValue(model,R_VARIABLE_FORCE,0,1);
-    QVERIFY2(std::fabs(reaction+tipForce) < 0.02*tipForce,
+    QVERIFY2(std::fabs(reaction+tipForce) < 1.0e-6*tipForce,
              qPrintable(QString("Reaction = %1 N, expected %2 N").arg(reaction).arg(-tipForce)));
 }
 
@@ -1867,22 +1883,39 @@ void TestSolverStress::axisymmetricGeometryIsValidated()
 
 void TestSolverStress::thermalSurfaceExpansion_data()
 {
+    QTest::addColumn<int>("elementType");
     QTest::addColumn<int>("formulation");
-    QTest::newRow("plane-stress") << int(RElementFormulation::PlaneStress);
-    QTest::newRow("plane-strain") << int(RElementFormulation::PlaneStrain);
+    QTest::addColumn<double>("deltaT");
+    QTest::newRow("plane-stress")
+        << int(R_ELEMENT_QUAD1) << int(RElementFormulation::PlaneStress) << 50.0;
+    QTest::newRow("plane-strain")
+        << int(R_ELEMENT_QUAD1) << int(RElementFormulation::PlaneStrain) << 50.0;
+    QTest::newRow("tri3-plane-stress")
+        << int(R_ELEMENT_TRI1) << int(RElementFormulation::PlaneStress) << 50.0;
+    QTest::newRow("tri3-plane-strain")
+        << int(R_ELEMENT_TRI1) << int(RElementFormulation::PlaneStrain) << 50.0;
+    QTest::newRow("quad4-plane-strain-cooling")
+        << int(R_ELEMENT_QUAD1) << int(RElementFormulation::PlaneStrain) << -50.0;
 }
 
-//! A free axial edge with restrained transverse strain expands according to
-//! the selected 2-D constitutive law. This protects both the equivalent nodal
-//! thermal force and the stress-recovery subtraction from thickness leakage.
+//! A free axial edge with restrained transverse strain responds to heating and
+//! cooling according to the selected 3-D constitutive law. Checking every normal
+//! stress and the invariant protects thermal load assembly and stress recovery. The
+//! environment temperature is the stress-free reference; current temperature
+//! defaults to 293.15 K, so deltaT is current minus reference.
 void TestSolverStress::thermalSurfaceExpansion()
 {
+    QFETCH(int,elementType);
     QFETCH(int,formulation);
+    QFETCH(double,deltaT);
     constexpr double alpha = 1.2e-5;
-    constexpr double deltaT = 50.0;
+    constexpr double currentTemperature = 293.15;
+    constexpr double sectionArea = 0.1*0.02;
     constexpr double v = 0.25;
+    const double referenceTemperature = currentTemperature-deltaT;
     const RElementFormulation selected = static_cast<RElementFormulation>(formulation);
-    RModel model = buildSurfaceStrip(0.0,R_ELEMENT_QUAD1,selected,alpha,293.15-deltaT);
+    RModel model = buildSurfaceStrip(0.0,static_cast<RElementType>(elementType),selected,
+                                     alpha,referenceTemperature);
     model.setProblemTaskTree(RProblemTaskItem(R_PROBLEM_STRESS));
 
     QString solverError;
@@ -1890,19 +1923,26 @@ void TestSolverStress::thermalSurfaceExpansion()
 
     const double expectedStrain = selected == RElementFormulation::PlaneStress
                                 ? alpha*deltaT*(1.0+v)
-                                : alpha*deltaT/(1.0-v);
+                                : alpha*deltaT*(1.0+v)/(1.0-v);
     const double expectedTip = expectedStrain*barLength;
     const uint tip0 = model.getNNodes()-2;
     const uint tip1 = model.getNNodes()-1;
     const double tip = 0.5*(nodeValue(model,R_VARIABLE_DISPLACEMENT,0,tip0)
                            + nodeValue(model,R_VARIABLE_DISPLACEMENT,0,tip1));
-    QVERIFY2(std::fabs(tip-expectedTip) < 0.02*expectedTip,
+    QVERIFY2(std::fabs(tip-expectedTip) < 1.0e-6*std::fabs(expectedTip),
              qPrintable(QString("Thermal tip displacement = %1 m, expected %2 m")
                         .arg(tip).arg(expectedTip)));
 
     const double expectedStressY = selected == RElementFormulation::PlaneStress
                                  ? -elasticityModulus*alpha*deltaT
-                                 : -elasticityModulus*alpha*deltaT/(1.0-v*v);
+                                 : -elasticityModulus*alpha*deltaT/(1.0-v);
+    const double expectedStressZ = selected == RElementFormulation::PlaneStress
+                                 ? 0.0
+                                 : expectedStressY;
+    // The principal stresses are (0, sigma_y, 0) or (0, sigma_y, sigma_y).
+    const double expectedVonMises = std::fabs(expectedStressY);
+    const double stressTolerance = 1.0e-6*std::fabs(expectedStressY);
+    uint checked = 0;
     for (uint i=0;i<model.getNElements();i++)
     {
         if (!R_ELEMENT_TYPE_IS_SURFACE(model.getElement(i).getType()))
@@ -1911,12 +1951,27 @@ void TestSolverStress::thermalSurfaceExpansion()
         }
         const double stressX = elementValue(model,R_VARIABLE_STRESS_X,i);
         const double stressY = elementValue(model,R_VARIABLE_STRESS_Y,i);
-        QVERIFY2(std::fabs(stressX) < 0.02*std::fabs(expectedStressY),
+        const double stressZ = elementValue(model,R_VARIABLE_STRESS_Z,i);
+        const double vonMises = elementValue(model,R_VARIABLE_STRESS_VON_MISES,i);
+        QVERIFY2(std::fabs(stressX) < stressTolerance,
                  qPrintable(QString("Element %1: free thermal stress X = %2 Pa").arg(i).arg(stressX)));
-        QVERIFY2(std::fabs(stressY-expectedStressY) < 0.02*std::fabs(expectedStressY),
+        QVERIFY2(std::fabs(stressY-expectedStressY) < stressTolerance,
                  qPrintable(QString("Element %1: thermal stress Y = %2 Pa, expected %3 Pa")
                             .arg(i).arg(stressY).arg(expectedStressY)));
+        QVERIFY2(std::fabs(stressZ-expectedStressZ) < stressTolerance,
+                 qPrintable(QString("Element %1: thermal stress Z = %2 Pa, expected %3 Pa")
+                            .arg(i).arg(stressZ).arg(expectedStressZ)));
+        QVERIFY2(std::fabs(vonMises-expectedVonMises) < stressTolerance,
+                 qPrintable(QString("Element %1: thermal von Mises = %2 Pa, expected %3 Pa")
+                            .arg(i).arg(vonMises).arg(expectedVonMises)));
+        checked++;
     }
+    QVERIFY(checked > 0);
+
+    const double reaction = nodeValue(model,R_VARIABLE_FORCE,0,0)
+                          + nodeValue(model,R_VARIABLE_FORCE,0,1);
+    QVERIFY2(std::fabs(reaction) < stressTolerance*sectionArea,
+             qPrintable(QString("Axial support reaction = %1 N, expected zero").arg(reaction)));
 }
 
 //! The reported von Mises stress has to be the classical invariant of the

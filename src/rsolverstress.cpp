@@ -504,6 +504,17 @@ void buildSurfaceConstitutiveMatrix(RElementFormulation formulation,
                  RElementDescriptor::formulationToId(formulation).toUtf8().constData());
 }
 
+double surfaceConstitutiveThermalStrain(RElementFormulation formulation,
+                                       double poissonRatio,
+                                       double freeThermalStrain)
+{
+    // In plane strain the reduced matrix has two normal columns. Include the
+    // constrained direction's thermal contribution in their effective strain.
+    return formulation == RElementFormulation::PlaneStrain
+         ? (1.0+poissonRatio)*freeThermalStrain
+         : freeThermalStrain;
+}
+
 void validateSurfaceFormulation(const RSurface &surface)
 {
     if (surface.getStructuralFormulation() != RElementFormulation::PlaneStress &&
@@ -2223,7 +2234,8 @@ void RSolverStress::prepare()
         double surfaceArea = surface.findArea(this->pModel->getNodes(),this->pModel->getElements());
         double surfaceThickness = surface.getThickness();
         validateSurfaceFormulation(surface);
-        const bool axisymmetric = surface.getStructuralFormulation() == RElementFormulation::Axisymmetric;
+        const RElementFormulation formulation = surface.getStructuralFormulation();
+        const bool axisymmetric = formulation == RElementFormulation::Axisymmetric;
         const bool structuralSurface = axisymmetric || surfaceThickness > 0.0;
         const double surfaceMeasure = axisymmetric
                                     ? findAxisymmetricMeasure(surface,this->pModel->getNodes(),this->pModel->getElements())
@@ -2284,9 +2296,11 @@ void RSolverStress::prepare()
                 double E = this->elementElasticityModulus[elementID];
                 double v = this->elementPoissonRatio[elementID];
 
-                buildSurfaceConstitutiveMatrix(surface.getStructuralFormulation(),E,v,De);
+                buildSurfaceConstitutiveMatrix(formulation,E,v,De);
 
-                double dT = this->elementTemperature[elementID] - this->elementEnvironmentTemperature[elementID];
+                const double dT = this->elementTemperature[elementID] - this->elementEnvironmentTemperature[elementID];
+                const double freeThermalStrain = this->elementThermalExpansion[elementID]*dT;
+                const double thermalStrain = surfaceConstitutiveThermalStrain(formulation,v,freeThermalStrain);
 
                 RR3Vector normal(0.0,0.0,0.0);
                 if (!axisymmetric)
@@ -2412,8 +2426,7 @@ void RSolverStress::prepare()
                         // Thermal expansion
                         if (structuralSurface)
                         {
-                            const double thermalScale = this->elementThermalExpansion[elementID]
-                                                      * dT * integrationScale;
+                            const double thermalScale = thermalStrain*integrationScale;
                             const uint nThermalNormals = axisymmetric ? 3u : 2u;
                             for (uint n=0;n<nThermalNormals;n++)
                             {
@@ -5194,7 +5207,8 @@ void RSolverStress::process()
     {
         RSurface &surface = this->pModel->getSurface(i);
         double surfaceThickness = surface.getThickness();
-        const bool axisymmetric = surface.getStructuralFormulation() == RElementFormulation::Axisymmetric;
+        const RElementFormulation formulation = surface.getStructuralFormulation();
+        const bool axisymmetric = formulation == RElementFormulation::Axisymmetric;
 
         if (!axisymmetric && surfaceThickness == 0.0)
         {
@@ -5229,9 +5243,6 @@ void RSolverStress::process()
                 const uint nStrainComponents = axisymmetric ? 4u : 3u;
                 RRVector Qe(nStrainComponents,0.0);
                 double accumulatedStressWeight = 0.0;
-                double QeN = 0.0;
-                double QeS = 0.0;
-                double QeVM = 0.0;
 
                 RRMatrix B(element.size(),2,0.0);
                 RRMatrix Be(element.size()*2,nStrainComponents,0.0);
@@ -5246,7 +5257,7 @@ void RSolverStress::process()
                 double E = this->elementElasticityModulus[elementID];
                 double v = this->elementPoissonRatio[elementID];
 
-                buildSurfaceConstitutiveMatrix(surface.getStructuralFormulation(),E,v,De);
+                buildSurfaceConstitutiveMatrix(formulation,E,v,De);
 
                 RRVector lxe(element.size()*2);
                 if (axisymmetric)
@@ -5283,7 +5294,9 @@ void RSolverStress::process()
                     xe[3*k+2] = this->nodeDisplacement.z[element.getNodeId(k)];
                 }
 
-                double dT = this->elementTemperature[elementID] - this->elementEnvironmentTemperature[elementID];
+                const double dT = this->elementTemperature[elementID] - this->elementEnvironmentTemperature[elementID];
+                const double freeThermalStrain = this->elementThermalExpansion[elementID]*dT;
+                const double thermalStrain = surfaceConstitutiveThermalStrain(formulation,v,freeThermalStrain);
 
                 for (uint k=0;k<nInp;k++)
                 {
@@ -5342,7 +5355,6 @@ void RSolverStress::process()
                     RRMatrix::mlt(KeRt,RtT,Ke,true);
 
                     localThermalForce.fill(0.0);
-                    const double thermalStrain = this->elementThermalExpansion[elementID] * dT;
                     const uint nThermalNormals = axisymmetric ? 3u : 2u;
                     for (uint m=0;m<element.size();m++)
                     {
@@ -5386,29 +5398,31 @@ void RSolverStress::process()
                     }
                 }
 
-                // Nodal force is the internal elastic force K*u. There is no
-                // acceleration state in the formulation, so no inertia term.
+                // The internal nodal force is K*u minus the equivalent thermal load.
                 RRMatrix::mlt(Ke,xe,fe);
                 for (uint m=0;m<fe.size();m++)
                 {
                     fe[m] -= thermalForce[m];
                 }
 
+                double stressZ = 0.0;
                 if (axisymmetric)
                 {
-                    QeN = std::sqrt(Qe[0]*Qe[0] + Qe[1]*Qe[1] + Qe[2]*Qe[2]
-                                     - Qe[0]*Qe[1] - Qe[1]*Qe[2] - Qe[2]*Qe[0]);
-                    QeS = std::sqrt(3.0*Qe[3]*Qe[3]);
-                    QeVM = std::sqrt(QeN*QeN+QeS*QeS);
+                    stressZ = Qe[2];
                 }
-                else
+                else if (formulation == RElementFormulation::PlaneStrain)
                 {
-                    QeN = std::sqrt(Qe[0] * Qe[0] + Qe[1] * Qe[1] - Qe[0] * Qe[1]);
-                    QeS = std::sqrt(3.0 * Qe[2] * Qe[2]);
-                    // Von Mises combines the normal and the shear invariant in
-                    // quadrature, not by adding them.
-                    QeVM = std::sqrt(QeN * QeN + QeS * QeS);
+                    // E*eps_zz = sigma_zz - nu*(sigma_xx + sigma_yy) + E*alpha*dT = 0.
+                    stressZ = v*(Qe[0]+Qe[1])-E*freeThermalStrain;
                 }
+                const double stressXY = Qe[axisymmetric ? 3u : 2u];
+                const double normalXY = Qe[0]-Qe[1];
+                const double normalYZ = Qe[1]-stressZ;
+                const double normalZX = stressZ-Qe[0];
+                const double normalInvariant = std::sqrt(0.5*(normalXY*normalXY
+                                                            + normalYZ*normalYZ
+                                                            + normalZX*normalZX));
+                const double shearInvariant = std::sqrt(3.0)*std::fabs(stressXY);
 
                 #pragma omp critical
                 {
@@ -5421,21 +5435,14 @@ void RSolverStress::process()
                 }
 
                 // Writes below are per-element - no synchronization needed.
-                // In-plane components, in the local element frame.
+                // Surface stress components in the local element frame.
                 this->elementStress[0][elementID] = Qe[0];
                 this->elementStress[1][elementID] = Qe[1];
-                if (axisymmetric)
-                {
-                    this->elementStress[2][elementID] = Qe[2];
-                    this->elementStress[5][elementID] = Qe[3];
-                }
-                else
-                {
-                    this->elementStress[5][elementID] = Qe[2];
-                }
-                this->elementNormalStress[elementID] = QeN;
-                this->elementShearStress[elementID] = QeS;
-                this->elementVonMisses[elementID] = QeVM;
+                this->elementStress[2][elementID] = stressZ;
+                this->elementStress[5][elementID] = stressXY;
+                this->elementNormalStress[elementID] = normalInvariant;
+                this->elementShearStress[elementID] = shearInvariant;
+                this->elementVonMisses[elementID] = std::hypot(normalInvariant,shearInvariant);
             }
             catch (const RError &rError)
             {
