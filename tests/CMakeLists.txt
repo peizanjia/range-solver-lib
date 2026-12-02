@@ -32,6 +32,7 @@ set(range_solver_lib_tests
     tst_structural_cable_kernel
     tst_structural_cable_control_input
     tst_structural_cable_equilibrium
+    tst_structural_truss_arc_length
     tst_structural_truss_assembly
     tst_structural_truss_dynamics
     tst_structural_truss_dynamics_fe
