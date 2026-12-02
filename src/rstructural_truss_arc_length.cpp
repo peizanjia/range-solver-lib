@@ -128,7 +128,10 @@ RStructuralStaticTrussModelData passiveModel(const RModel &source)
     const auto &setup = source.getProblemSetup();
     if (setup.getStructuralCableSetup().enabled || setup.getStructuralPiezoSetup().enabled
         || setup.getStructuralPiezoLayeredSetup().enabled || setup.getStructuralPiezoAxialSetup().enabled
-        || setup.getStructuralThermalControlSetup().enabled)
+        || setup.getStructuralThermalControlSetup().enabled
+        || setup.getStructuralPiezoReadoutSetup().hasNonDefaultData()
+        || setup.getStructuralNativeControlSpec().hasNonDefaultData() || setup.getStructuralNativeControlState().available
+        || setup.getStructuralPiezoLayeredRestart().available || setup.getStructuralPiezoAxialRestart().available)
         throw std::invalid_argument("Arc-length continuation requires passive, isothermal TRUSS1 statics");
     auto data = RStructuralStaticTrussModel::build(source);
     if (std::any_of(data.prescribedDisplacements.begin(), data.prescribedDisplacements.end(),

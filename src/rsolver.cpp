@@ -800,6 +800,9 @@ public:
 
 void RSolver::_init()
 {
+    if (this->pModel->getProblemSetup().getStructuralStaticContinuationSetup().enabled)
+        throw RError(RError::Type::InvalidInput,R_ERROR_REF,
+                     "Native static continuation requires the dedicated --continuation-output execution mode.");
     if (this->pModel->getProblemSetup().getStructuralPiezoAxialSetup().enabled)
     {
         // Certify the actual axial operators before any generic result cleanup
@@ -1597,6 +1600,9 @@ void RSolver::runNativePiezo(NativeRun &run,uint stepBudget,std::unique_ptr<RMod
 
 void RSolver::run()
 {
+    if (this->pModel->getProblemSetup().getStructuralStaticContinuationSetup().enabled)
+        throw RError(RError::Type::InvalidInput,R_ERROR_REF,
+                     "Native static continuation requires the dedicated --continuation-output execution mode.");
     if (this->nativeAxialRun ||
         this->pModel->getProblemSetup().getStructuralPiezoAxialSetup().hasNonDefaultData() ||
         this->pModel->getProblemSetup().getStructuralPiezoAxialRestart().hasNonDefaultData())
