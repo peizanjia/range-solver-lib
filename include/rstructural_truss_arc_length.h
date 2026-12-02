@@ -69,6 +69,8 @@ public:
     //! Return a separate RModel carrying the committed mechanical solution.
     //! Its input loads remain the reference pattern. Read the multiplier from accepted().
     RModel resultModel(const RModel &source) const;
+    //! Check the physical source identity and all persisted mechanical fields of the accepted point.
+    void verifyResultModel(const RModel &candidate) const;
 
 private:
     struct Evaluation;

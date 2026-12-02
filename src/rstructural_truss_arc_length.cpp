@@ -377,3 +377,26 @@ RModel RStructuralTrussArcLength::resultModel(const RModel &source) const
     RStructuralStaticTrussModel::publishMechanical(result, displacement, assembled.internalForces, axialForces);
     return result;
 }
+
+void RStructuralTrussArcLength::verifyResultModel(const RModel &candidate) const
+{
+    const auto expected = resultModel(candidate);
+    constexpr auto mismatch = "Accepted continuation MODEL fields differ from its checkpoint";
+    if (candidate.getNVariables() != expected.getNVariables())
+        throw std::invalid_argument(mismatch);
+    for (uint index = 0; index < expected.getNVariables(); ++index)
+    {
+        const auto &want = expected.getVariable(index);
+        const uint position = candidate.findVariable(want.getType());
+        if (position == RConstants::eod)
+            throw std::invalid_argument(mismatch);
+        const auto &got = candidate.getVariable(position);
+        if (got.getApplyType() != want.getApplyType() || got.getUnits() != want.getUnits() ||
+            got.getNVectors() != want.getNVectors() || got.getNValues() != want.getNValues())
+            throw std::invalid_argument(mismatch);
+        for (uint component = 0; component < want.getNVectors(); ++component)
+            for (uint row = 0; row < want.getNValues(); ++row)
+                if (got.getValue(component,row) != want.getValue(component,row))
+                    throw std::invalid_argument(mismatch);
+    }
+}
