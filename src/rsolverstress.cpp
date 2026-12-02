@@ -5484,16 +5484,14 @@ void RSolverStress::process()
                 const RElement &element = this->pModel->getElement(elementID);
                 R_ERROR_ASSERT(R_ELEMENT_TYPE_IS_VOLUME(element.getType()));
                 uint nInp = RElement::getNIntegrationPoints(element.getType());
-                RRMatrix Ke(element.size()*3,element.size()*3,0.0);
                 RRVector fe(element.size()*3,0.0);
                 RRVector xe(element.size()*3,0.0);
                 RRVector Qe(6,0.0);
+                RRVector strain, stress, forceAtPoint;
 
                 RRMatrix B(element.size(),3);
                 RRMatrix Be(element.size()*3,6);
                 RRMatrix BeT(6,element.size()*3);
-                RRMatrix BeD(element.size()*3,6);
-                RRMatrix Ket(element.size()*3,element.size()*3);
 
                 RRMatrix De(6,6,0.0);
 
@@ -5506,7 +5504,11 @@ void RSolverStress::process()
                 De[3][3] = De[4][4] = De[5][5] = (1-2*v)/2;
                 De *= E/((1+v)*(1-2*v));
 
-                double dT = this->elementTemperature[elementID] - this->elementEnvironmentTemperature[elementID];
+                const double dT = this->elementTemperature[elementID] - this->elementEnvironmentTemperature[elementID];
+                // A mode is an incremental displacement with arbitrary sign and no static strain offset.
+                const double freeThermalStrain = this->problemType == R_PROBLEM_STRESS
+                    ? this->elementThermalExpansion[elementID] * dT : 0.0;
+                const double stressWeight = 1.0 / double(nInp);
 
                 for (uint k=0;k<element.size();k++)
                 {
@@ -5519,7 +5521,6 @@ void RSolverStress::process()
                 for (uint k=0;k<nInp;k++)
                 {
                     const RElementShapeFunction &shapeFunc = RElement::getShapeFunction(element.getType(),k);
-                    const RRVector &N = shapeFunc.getN();
                     const RRMatrix &dN = shapeFunc.getDN();
                     RRMatrix J, Rt;
                     double detJ = element.findJacobian(this->pModel->getNodes(),k,J,Rt);
@@ -5543,46 +5544,30 @@ void RSolverStress::process()
                     }
                     BeT.transpose(Be);
 
-                    RRMatrix::mlt(Be,De,BeD);
-                    RRMatrix::mlt(BeD,BeT,Ket);
-                    for (uint m=0;m<3*element.size();m++)
+                    RRMatrix::mlt(BeT,xe,strain);
+                    for (uint n=0;n<3;n++)
                     {
-                        for (uint n=0;n<3*element.size();n++)
-                        {
-                            // Stiffness matrix
-                            Ke[m][n] += Ket[m][n] * detJ * shapeFunc.getW();
-                        }
+                        strain[n] -= freeThermalStrain;
                     }
-
-                    double integValue = 1.0/double(nInp);
-
-                    // Element level stress.
-                    for (uint m=0;m<element.size();m++)
+                    RRMatrix::mlt(De,strain,stress);
+                    for (uint n=0;n<6;n++)
                     {
-                        for (uint n=0;n<6;n++)
-                        {
-                            Qe[n] += BeD[3*m+0][n] * this->nodeDisplacement.x[element.getNodeId(m)] * integValue
-                                  +  BeD[3*m+1][n] * this->nodeDisplacement.y[element.getNodeId(m)] * integValue
-                                  +  BeD[3*m+2][n] * this->nodeDisplacement.z[element.getNodeId(m)] * integValue;
-                        }
-                        for (uint n=0;n<3;n++)
-                        {
-                            Qe[0] -= BeD[3*m+0][n] * this->elementThermalExpansion[elementID] * dT * integValue;
-                            Qe[1] -= BeD[3*m+1][n] * this->elementThermalExpansion[elementID] * dT * integValue;
-                            Qe[2] -= BeD[3*m+2][n] * this->elementThermalExpansion[elementID] * dT * integValue;
-                        }
+                        Qe[n] += stress[n] * stressWeight;
+                    }
+                    // Integrate B^T*sigma to retain the equivalent thermal force in the internal balance.
+                    RRMatrix::mlt(Be,stress,forceAtPoint);
+                    const double volumeWeight = detJ * shapeFunc.getW();
+                    for (uint m=0;m<fe.size();m++)
+                    {
+                        fe[m] += forceAtPoint[m] * volumeWeight;
                     }
                 }
 
-                // Nodal force is the internal elastic force K*u. There is no
-                // acceleration state in the formulation, so no inertia term.
-                RRMatrix::mlt(Ke,xe,fe);
-
-                double QeN = std::sqrt(Qe[0]*Qe[0] + Qe[1]*Qe[1] + Qe[2]*Qe[2] - (Qe[0]*Qe[1] + Qe[1]*Qe[2] + Qe[2]*Qe[0]));
-                double QeS = std::sqrt(3.0 * (Qe[3]*Qe[3] + Qe[4]*Qe[4] + Qe[5]*Qe[5]));
-                // Von Mises combines the normal and the shear invariant in
-                // quadrature, not by adding them.
-                double QeVM = std::sqrt(QeN*QeN + QeS*QeS);
+                const double normalXY = Qe[0]-Qe[1];
+                const double normalYZ = Qe[1]-Qe[2];
+                const double normalZX = Qe[2]-Qe[0];
+                const double normalInvariant = std::sqrt(0.5*(normalXY*normalXY + normalYZ*normalYZ + normalZX*normalZX));
+                const double shearInvariant = std::sqrt(3.0*(Qe[3]*Qe[3] + Qe[4]*Qe[4] + Qe[5]*Qe[5]));
 
                 #pragma omp critical
                 {
@@ -5600,9 +5585,9 @@ void RSolverStress::process()
                 {
                     this->elementStress[n][elementID] = Qe[n];
                 }
-                this->elementNormalStress[elementID] = QeN;
-                this->elementShearStress[elementID] = QeS;
-                this->elementVonMisses[elementID] = QeVM;
+                this->elementNormalStress[elementID] = normalInvariant;
+                this->elementShearStress[elementID] = shearInvariant;
+                this->elementVonMisses[elementID] = std::hypot(normalInvariant,shearInvariant);
             }
             catch (const RError &rError)
             {

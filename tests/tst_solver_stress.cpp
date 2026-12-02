@@ -1,8 +1,10 @@
 #include <QtTest>
 
+#include <array>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "rml_model.h"
@@ -1503,6 +1505,9 @@ private slots:
     void quadraticSurfacePatch();
     void thermalSurfaceExpansion_data();
     void thermalSurfaceExpansion();
+    void thermalSolidRecovery_data();
+    void thermalSolidRecovery();
+    void modalSolidRecoveryIgnoresThermalOffset();
     void axisymmetricThermalExpansion_data();
     void axisymmetricThermalExpansion();
     void axisymmetricCylinderConverges();
@@ -1972,6 +1977,220 @@ void TestSolverStress::thermalSurfaceExpansion()
                           + nodeValue(model,R_VARIABLE_FORCE,0,1);
     QVERIFY2(std::fabs(reaction) < stressTolerance*sectionArea,
              qPrintable(QString("Axial support reaction = %1 N, expected zero").arg(reaction)));
+}
+
+void TestSolverStress::thermalSolidRecovery_data()
+{
+    QTest::addColumn<int>("elementType");
+    QTest::addColumn<bool>("restrained");
+    QTest::addColumn<double>("deltaT");
+    QTest::newRow("tetra4-fixed-heating") << int(R_ELEMENT_TETRA1) << true << 50.0;
+    QTest::newRow("tetra4-fixed-cooling") << int(R_ELEMENT_TETRA1) << true << -50.0;
+    QTest::newRow("tetra4-isothermal") << int(R_ELEMENT_TETRA1) << true << 0.0;
+    QTest::newRow("tetra4-free-heating") << int(R_ELEMENT_TETRA1) << false << 50.0;
+    QTest::newRow("wedge6-fixed-heating") << int(R_ELEMENT_WEDGE1) << true << 50.0;
+    QTest::newRow("wedge6-free-heating") << int(R_ELEMENT_WEDGE1) << false << 50.0;
+    QTest::newRow("hexa8-fixed-heating") << int(R_ELEMENT_HEXA1) << true << 50.0;
+    QTest::newRow("hexa8-free-heating") << int(R_ELEMENT_HEXA1) << false << 50.0;
+}
+
+void TestSolverStress::thermalSolidRecovery()
+{
+    QFETCH(int,elementType);
+    QFETCH(bool,restrained);
+    QFETCH(double,deltaT);
+    constexpr double alpha = 1.2e-5;
+    constexpr double v = 0.25;
+    constexpr double currentTemperature = 293.15;
+    constexpr double displacementTolerance = 6.0e-10;
+    constexpr double stressTolerance = 240.0;
+    constexpr double forceTolerance = 40.0;
+
+    using Direction = std::array<double,3>;
+    std::vector<Direction> vertices;
+    std::vector<Direction> integratedGradients;
+    // For uniform sigma, a node's Cartesian force is sigma times the
+    // exact cell integral of grad(N). These unit-cell integrals use the
+    // analytic linear simplex, triangle-by-line, and tensor-product bases.
+    constexpr double sixth = 1.0/6.0;
+    uint yAxisVertex = 2;
+    switch (elementType)
+    {
+        case R_ELEMENT_TETRA1:
+            vertices = {{0,0,0}, {1,0,0}, {0,1,0}, {0,0,1}};
+            integratedGradients = {{-sixth,-sixth,-sixth}, {sixth,0,0}, {0,sixth,0}, {0,0,sixth}};
+            break;
+        case R_ELEMENT_WEDGE1:
+            vertices = {{0,0,0}, {1,0,0}, {0,1,0}, {0,0,1}, {1,0,1}, {0,1,1}};
+            integratedGradients = {{-0.25,-0.25,-sixth}, {0.25,0,-sixth}, {0,0.25,-sixth},
+                                   {-0.25,-0.25,sixth}, {0.25,0,sixth}, {0,0.25,sixth}};
+            break;
+        case R_ELEMENT_HEXA1:
+            vertices = {{0,0,0}, {1,0,0}, {1,1,0}, {0,1,0}, {0,0,1}, {1,0,1}, {1,1,1}, {0,1,1}};
+            for (const auto &vertex : vertices)
+                integratedGradients.push_back({0.5*vertex[0]-0.25,0.5*vertex[1]-0.25,0.5*vertex[2]-0.25});
+            yAxisVertex = 3;
+            break;
+        default:
+            QFAIL("Unsupported solid element in thermal patch");
+    }
+
+    RModel model;
+    model.setProblemTaskTree(RProblemTaskItem(R_PROBLEM_STRESS));
+    const uint nodeCount = uint(vertices.size());
+    model.setNNodes(nodeCount);
+    RElement element(static_cast<RElementType>(elementType));
+    for (uint node = 0; node < nodeCount; ++node)
+    {
+        const auto &vertex = vertices[node];
+        model.getNode(node).set(vertex[0],vertex[1],vertex[2]);
+        element.setNodeId(node,node);
+    }
+    model.addElement(element,true,0);
+
+    RMaterial material(RMaterial::Solid);
+    for (const auto &[type,value] : {std::pair{RMaterialProperty::ModulusOfElasiticity,elasticityModulus},
+                                    std::pair{RMaterialProperty::PoissonRatio,v},
+                                    std::pair{RMaterialProperty::Density,density},
+                                    std::pair{RMaterialProperty::ThermalExpansionCoefficient,alpha}})
+    {
+        RMaterialProperty property(type);
+        property.add(currentTemperature,value);
+        material.add(property);
+    }
+    auto &volume = model.getVolume(0);
+    volume.setMaterial(material);
+    REnvironmentCondition temperature(R_ENVIRONMENT_CONDITION_TEMPERATURE);
+    temperature.getComponent(temperature.findComponentPosition(R_VARIABLE_TEMPERATURE))
+        .add(0.0,currentTemperature-deltaT);
+    volume.addEnvironmentCondition(temperature);
+    REnvironmentCondition gravity(R_ENVIRONMENT_CONDITION_G_ACCELERATION);
+    for (const auto axis : {R_VARIABLE_G_ACCELERATION_X,R_VARIABLE_G_ACCELERATION_Y,R_VARIABLE_G_ACCELERATION_Z})
+        gravity.getComponent(gravity.findComponentPosition(axis)).add(0.0,0.0);
+    volume.addEnvironmentCondition(gravity);
+
+    // Remove just the rigid modes in the free case. Fix XYZ at the origin,
+    // YZ at the vertex on the X axis, and Z at the vertex on the Y axis.
+    constexpr RVariableType axes[] = {R_VARIABLE_DISPLACEMENT_X,R_VARIABLE_DISPLACEMENT_Y,R_VARIABLE_DISPLACEMENT_Z};
+    for (uint node = 0; node < nodeCount; ++node)
+    {
+        uint firstFixedAxis = 0;
+        if (!restrained && node != 0)
+        {
+            if (node != 1 && node != yAxisVertex) continue;
+            firstFixedAxis = node == 1 ? 1 : 2;
+        }
+        const uint supportId = model.getNPoints();
+        RElement support(R_ELEMENT_POINT);
+        support.setNodeId(0,node);
+        model.addElement(support,true,supportId);
+        auto &point = model.getPoint(supportId);
+        point.setMaterial(material);
+        point.setVolume(0.0);
+        RBoundaryCondition fixed(R_BOUNDARY_CONDITION_DISPLACEMENT);
+        for (uint axis = 0; axis < 3; ++axis)
+        {
+            auto &component = fixed.getComponent(fixed.findComponentPosition(axes[axis]));
+            component.setEnabled(axis >= firstFixedAxis);
+            component.add(0.0,0.0);
+        }
+        point.addBoundaryCondition(fixed);
+    }
+    auto &cg = model.getMatrixSolverConf(RMatrixSolverConf::CG);
+    cg.setSolverCvgValue(1.0e-14);
+    cg.setOutputFrequency(0);
+    model.getTimeSolver().setEnabled(false);
+
+    QString solverError;
+    QVERIFY2(runSolver(model,solverError),qPrintable(solverError));
+    const double thermalStrain = alpha*deltaT;
+    const double expectedNormalStress = restrained ? -elasticityModulus*thermalStrain/(1.0-2.0*v) : 0.0;
+    const uint volumeElement = model.getVolume(0).get(0);
+    for (const auto type : {R_VARIABLE_STRESS_X,R_VARIABLE_STRESS_Y,R_VARIABLE_STRESS_Z})
+    {
+        const double stress = elementValue(model,type,volumeElement);
+        QVERIFY2(std::fabs(stress-expectedNormalStress) < stressTolerance,
+                 qPrintable(QString("%1 = %2 Pa, expected %3 Pa").arg(RVariable::getId(type)).arg(stress).arg(expectedNormalStress)));
+    }
+    for (const auto type : {R_VARIABLE_STRESS_XY,R_VARIABLE_STRESS_XZ,R_VARIABLE_STRESS_YZ,R_VARIABLE_STRESS_VON_MISES})
+    {
+        const double stress = elementValue(model,type,volumeElement);
+        QVERIFY2(std::fabs(stress) < stressTolerance,
+                 qPrintable(QString("%1 = %2 Pa, expected zero").arg(RVariable::getId(type)).arg(stress)));
+    }
+    for (uint node = 0; node < nodeCount; ++node)
+    {
+        for (uint axis = 0; axis < 3; ++axis)
+        {
+            const double expectedDisplacement = restrained ? 0.0 : thermalStrain*vertices[node][axis];
+            const double displacement = nodeValue(model,R_VARIABLE_DISPLACEMENT,axis,node);
+            QVERIFY2(std::fabs(displacement-expectedDisplacement) < displacementTolerance,
+                     qPrintable(QString("Node %1 axis %2 displacement = %3 m, expected %4 m")
+                                .arg(node).arg(axis).arg(displacement).arg(expectedDisplacement)));
+            const double expectedForce = expectedNormalStress*integratedGradients[node][axis];
+            const double force = nodeValue(model,R_VARIABLE_FORCE,axis,node);
+            QVERIFY2(std::fabs(force-expectedForce) < forceTolerance,
+                     qPrintable(QString("Node %1 axis %2 force = %3 N, expected %4 N")
+                                .arg(node).arg(axis).arg(force).arg(expectedForce)));
+        }
+    }
+}
+
+void TestSolverStress::modalSolidRecoveryIgnoresThermalOffset()
+{
+    constexpr uint slices = 2;
+    RModel isothermal = buildAxialModalMesh(slices,R_ELEMENT_TETRA1);
+    RMaterial material = isothermal.getVolume(0).getMaterial();
+    RMaterialProperty expansion(RMaterialProperty::ThermalExpansionCoefficient);
+    expansion.add(293.15,1.2e-5);
+    material.add(expansion);
+    isothermal.getVolume(0).setMaterial(material);
+    RModel heated = isothermal;
+    REnvironmentCondition reference(R_ENVIRONMENT_CONDITION_TEMPERATURE);
+    reference.getComponent(reference.findComponentPosition(R_VARIABLE_TEMPERATURE)).add(0.0,243.15);
+    heated.getVolume(0).addEnvironmentCondition(reference);
+
+    QString solverError;
+    const double referenceFrequency = solveFundamentalFrequency(isothermal,solverError);
+    QVERIFY2(std::isfinite(referenceFrequency) && referenceFrequency > 0.0,qPrintable(solverError));
+    const double heatedFrequency = solveFundamentalFrequency(heated,solverError);
+    QVERIFY2(std::fabs(heatedFrequency-referenceFrequency) < 1.0e-8*referenceFrequency,qPrintable(solverError));
+
+    // Modal normalization and sign are arbitrary. Normalize the signed fields
+    // by the same nonzero tip DOF to compare the two incremental solutions.
+    const uint tip = nodeId(slices,0,0);
+    const double tipReference = nodeValue(isothermal,R_VARIABLE_DISPLACEMENT,0,tip);
+    const double tipHeated = nodeValue(heated,R_VARIABLE_DISPLACEMENT,0,tip);
+    QVERIFY(std::isfinite(tipReference) && std::fabs(tipReference) > 1.0e-12);
+    QVERIFY(std::isfinite(tipHeated) && std::fabs(tipHeated) > 1.0e-12);
+    constexpr double stressTolerance = 1.0e-8*elasticityModulus/barLength;
+    constexpr double forceTolerance = stressTolerance*barArea;
+    const auto &volume = isothermal.getVolume(0);
+    QVERIFY(std::fabs(elementValue(isothermal,R_VARIABLE_STRESS_X,volume.get(0))/tipReference) > stressTolerance);
+    for (uint position = 0; position < volume.size(); ++position)
+    {
+        const uint element = volume.get(position);
+        for (const auto type : {R_VARIABLE_STRESS_X,R_VARIABLE_STRESS_Y,R_VARIABLE_STRESS_Z,
+                                R_VARIABLE_STRESS_XY,R_VARIABLE_STRESS_XZ,R_VARIABLE_STRESS_YZ})
+        {
+            const double actual = elementValue(heated,type,element)/tipHeated;
+            const double expected = elementValue(isothermal,type,element)/tipReference;
+            QVERIFY2(std::fabs(actual-expected) < stressTolerance,
+                     qPrintable(QString("Element %1 %2 per unit tip displacement changed by %3 Pa/m")
+                                .arg(element).arg(RVariable::getId(type)).arg(actual-expected)));
+        }
+    }
+    for (uint node = 0; node < isothermal.getNNodes(); ++node)
+    {
+        for (uint axis = 0; axis < 3; ++axis)
+        {
+            const double actual = nodeValue(heated,R_VARIABLE_FORCE,axis,node)/tipHeated;
+            const double expected = nodeValue(isothermal,R_VARIABLE_FORCE,axis,node)/tipReference;
+            QVERIFY2(std::fabs(actual-expected) < forceTolerance,
+                     qPrintable(QString("Node %1 axis %2 mode force per unit tip displacement changed by %3 N/m")
+                                .arg(node).arg(axis).arg(actual-expected)));
+        }
+    }
 }
 
 //! The reported von Mises stress has to be the classical invariant of the
